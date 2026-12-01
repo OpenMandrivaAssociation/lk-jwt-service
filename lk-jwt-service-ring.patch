@@ -1,0 +1,12 @@
+diff -Naur lk-jwt-service-0.10.0.orig/Cargo.toml lk-jwt-service-0.10.0/Cargo.toml
+--- lk-jwt-service-0.10.0.orig/Cargo.toml
++++ lk-jwt-service-0.10.0/Cargo.toml
+@@ -38,7 +38,7 @@
+ async-trait = "0.1"
+ thiserror = "2"
+ 
+-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "charset", "http2", "query", "system-proxy"] }
++reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "charset", "http2", "query", "system-proxy"] }
+ redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
+ 
+ chrono = { version = "0.4", features = ["serde"] }

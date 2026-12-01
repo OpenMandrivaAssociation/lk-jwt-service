@@ -1,0 +1,368 @@
+#!/bin/bash
+# Point lk-jwt-service at the local LiveKit key, and when Synapse 1.166
+# or newer is installed, publish the MatrixRTC transport and the
+# application-service registration it proxies to.
+#
+# Generated files are rewritten while they carry the managed-by marker.
+# Remove the marker to keep a hand-written file.
+set -euo pipefail
+
+marker='# managed-by: lk-jwt-setup'
+sysconfig=/etc/sysconfig/lk-jwt-service
+confdir=/etc/lk-jwt-service
+envfile=$confdir/environment
+reg=$confdir/registration.yaml
+synapse_reg=/etc/synapse/appservices/lk-jwt-service.yaml
+synapse_conf=/etc/synapse/conf.d/matrix-rtc.yaml
+
+die() {
+	echo "lk-jwt-setup: $*" >&2
+	exit 1
+}
+
+# The SFU key and YAML have to exist before this service reads them.
+if [ -x /usr/libexec/livekit-setup ]; then
+	/usr/libexec/livekit-setup
+else
+	die "/usr/libexec/livekit-setup is missing (the livekit package provides it)"
+fi
+
+if [ -r "$sysconfig" ]; then
+	# shellcheck disable=SC1090
+	. "$sysconfig"
+fi
+
+: "${LIVEKIT_URL:=ws://127.0.0.1:7880}"
+: "${LIVEKIT_JWT_BIND:=127.0.0.1:7882}"
+: "${LIVEKIT_SERVICE_URL:=}"
+: "${LIVEKIT_FULL_ACCESS_HOMESERVERS:=}"
+: "${LIVEKIT_CS_API_URL:=http://127.0.0.1:8008}"
+: "${LIVEKIT_CS_API_URL_OVERRIDES:=}"
+: "${LIVEKIT_LOG_LEVEL:=info}"
+
+is_port() {
+	case $1 in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+unquote() {
+	local v=$1
+	v=${v%%#*}
+	printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//;s/^'"'"'//;s/'"'"'$//'
+}
+
+validate_url() {
+	case $1 in
+		http://*|https://*|ws://*|wss://*) ;;
+		*) die "not an http(s) or ws(s) URL: $1" ;;
+	esac
+	case $1 in
+		*[[:space:]]*|*[\'\"\`\$\\,]*) die "URL has a forbidden character: $1" ;;
+	esac
+}
+
+reject_server_name() {
+	local n=$1 host
+	case $n in
+		'*') die "refusing LIVEKIT_FULL_ACCESS_HOMESERVERS=*" ;;
+		''|*[!A-Za-z0-9._:-\[\]]*) die "server name has an unexpected character: $n" ;;
+	esac
+	host=$n
+	case $n in
+		\[*\]) ;;
+		\[*\]:*) host=${n%]*} ;;
+		*:*) host=${n%:*} ;;
+	esac
+	case $host in
+		example.com|example.org|example.net|*.example.com|*.example.org|*.example.net)
+			die "server name $n is a documentation placeholder, not a homeserver"
+			;;
+	esac
+}
+
+file_is_ours() {
+	local f=$1
+	[ -e "$f" ] || return 0
+	[ -s "$f" ] || return 0
+	grep -q -F "$marker" "$f"
+}
+
+atomic_write() {
+	local dest=$1 mode=$2 owner=$3 tmp
+	tmp=$(mktemp "$(dirname "$dest")/.tmp.XXXXXX")
+	trap "rm -f $(printf '%q' "$tmp")" RETURN
+	cat >"$tmp"
+	chown "$owner" "$tmp"
+	chmod "$mode" "$tmp"
+	mv -f "$tmp" "$dest"
+	trap - RETURN
+}
+
+# systemd EnvironmentFile does not expand variables. Quote the value.
+env_line() {
+	printf '%s="%s"\n' "$1" "$2"
+}
+
+homeservers=$LIVEKIT_FULL_ACCESS_HOMESERVERS
+if [ -z "${homeservers//[[:space:]]/}" ] && [ -r /etc/sysconfig/synapse ]; then
+	homeservers=$(sed -n 's/^[[:space:]]*SYNAPSE_SERVER_NAME=//p' /etc/sysconfig/synapse | tail -n 1 || true)
+	homeservers=$(unquote "$homeservers")
+fi
+if [ -z "${homeservers//[[:space:]]/}" ] && [ -r /etc/synapse/homeserver.yaml ]; then
+	homeservers=$(sed -n 's/^server_name:[[:space:]]*//p' /etc/synapse/homeserver.yaml | head -n 1 || true)
+	homeservers=$(unquote "$homeservers")
+fi
+if [ -z "${homeservers//[[:space:]]/}" ]; then
+	die "no homeserver name. Set SYNAPSE_SERVER_NAME in /etc/sysconfig/synapse (then start synapse once), or set LIVEKIT_FULL_ACCESS_HOMESERVERS in $sysconfig. Not starting with a guessed name."
+fi
+
+normalized=${homeservers//,/ }
+read -r -a servers <<<"$normalized"
+[ "${#servers[@]}" -ge 1 ] || die "no homeserver name"
+for name in "${servers[@]}"; do
+	reject_server_name "$name"
+done
+hs_name=${servers[0]}
+full_access="${servers[*]}"
+
+LIVEKIT_URL=$(unquote "$LIVEKIT_URL")
+LIVEKIT_URL=${LIVEKIT_URL%/}
+validate_url "$LIVEKIT_URL"
+
+LIVEKIT_JWT_BIND=$(unquote "$LIVEKIT_JWT_BIND")
+case $LIVEKIT_JWT_BIND in
+	*[!A-Za-z0-9.:\[\]]*) die "LIVEKIT_JWT_BIND has an unexpected character" ;;
+esac
+case $LIVEKIT_JWT_BIND in
+	\[*\]:*)
+		jwt_host=${LIVEKIT_JWT_BIND%]*}
+		jwt_host=${jwt_host#\[}
+		jwt_port=${LIVEKIT_JWT_BIND##*:}
+		;;
+	*:*)
+		jwt_host=${LIVEKIT_JWT_BIND%:*}
+		jwt_port=${LIVEKIT_JWT_BIND##*:}
+		;;
+	*)
+		die "LIVEKIT_JWT_BIND must be host:port"
+		;;
+esac
+is_port "$jwt_port" || die "LIVEKIT_JWT_BIND has a bad port"
+case $jwt_host in
+	''|0.0.0.0|::|'*') jwt_host=127.0.0.1 ;;
+esac
+case $jwt_host in
+	::1) local_service_url="http://[::1]:$jwt_port" ;;
+	*) local_service_url="http://$jwt_host:$jwt_port" ;;
+esac
+
+service_url=$local_service_url
+if [ -n "${LIVEKIT_SERVICE_URL//[[:space:]]/}" ]; then
+	service_url=$(unquote "$LIVEKIT_SERVICE_URL")
+	service_url=${service_url%/}
+	validate_url "$service_url"
+	case $service_url in
+		http://*|https://*) ;;
+		*) die "LIVEKIT_SERVICE_URL must be http:// or https://" ;;
+	esac
+fi
+
+LIVEKIT_CS_API_URL=$(unquote "$LIVEKIT_CS_API_URL")
+LIVEKIT_CS_API_URL=${LIVEKIT_CS_API_URL%/}
+validate_url "$LIVEKIT_CS_API_URL"
+case $LIVEKIT_CS_API_URL in
+	http://*|https://*) ;;
+	*) die "LIVEKIT_CS_API_URL must be http:// or https://" ;;
+esac
+
+if [ -n "${LIVEKIT_CS_API_URL_OVERRIDES//[[:space:]]/}" ]; then
+	overrides=$(unquote "$LIVEKIT_CS_API_URL_OVERRIDES")
+	case $overrides in
+		*[[:space:]]*) die "LIVEKIT_CS_API_URL_OVERRIDES must not contain spaces" ;;
+	esac
+	rest=$overrides
+	while [ -n "$rest" ]; do
+		entry=${rest%%,*}
+		if [ "$entry" = "$rest" ]; then
+			rest=
+		else
+			rest=${rest#*,}
+		fi
+		case $entry in
+			*=http://*|*=https://*) ;;
+			*) die "LIVEKIT_CS_API_URL_OVERRIDES entry must be server=http(s)://url" ;;
+		esac
+		validate_url "${entry#*=}"
+	done
+else
+	overrides=
+	for name in "${servers[@]}"; do
+		if [ -n "$overrides" ]; then
+			overrides="$overrides,"
+		fi
+		overrides="$overrides$name=$LIVEKIT_CS_API_URL"
+	done
+fi
+
+case $LIVEKIT_LOG_LEVEL in
+	trace|debug|info|warn|error) ;;
+	*) die "LIVEKIT_LOG_LEVEL must be trace, debug, info, warn or error" ;;
+esac
+
+[ -s /etc/livekit/key ] || die "/etc/livekit/key is missing. livekit-setup should have created it."
+
+if ! getent group lk-jwt >/dev/null || ! getent passwd lk-jwt >/dev/null; then
+	command -v systemd-sysusers >/dev/null || die "user lk-jwt does not exist"
+	systemd-sysusers /usr/lib/sysusers.d/lk-jwt-service.conf
+fi
+getent passwd lk-jwt >/dev/null || die "user lk-jwt does not exist"
+getent group lk-jwt >/dev/null || die "group lk-jwt does not exist"
+
+install -d -m 0750 -o root -g lk-jwt "$confdir"
+install -d -m 0750 -o lk-jwt -g lk-jwt /var/lib/lk-jwt-service
+
+read_token() {
+	local f=$1 field=$2 val
+	[ -s "$f" ] || return 0
+	val=$(sed -n "s/^${field}:[[:space:]]*//p" "$f" | head -n 1 || true)
+	val=$(unquote "$val")
+	case $val in
+		''|*[!0-9a-fA-F]*) return 0 ;;
+	esac
+	[ "${#val}" -ge 32 ] || return 0
+	printf '%s' "$val"
+}
+
+if file_is_ours "$envfile"; then
+	atomic_write "$envfile" 0640 root:lk-jwt <<EOF
+$marker
+# Generated from $sysconfig. Edit that file, not this one.
+$(env_line LIVEKIT_URL "$LIVEKIT_URL")
+$(env_line LIVEKIT_KEY_FILE /etc/livekit/key)
+$(env_line LIVEKIT_JWT_BIND "$LIVEKIT_JWT_BIND")
+$(env_line LIVEKIT_FULL_ACCESS_HOMESERVERS "$full_access")
+$(env_line LIVEKIT_HS_SERVER_NAME "$hs_name")
+$(env_line LIVEKIT_AS_REGISTRATION_FILE "$reg")
+$(env_line LIVEKIT_CS_API_URL_OVERRIDES "$overrides")
+$(env_line LIVEKIT_LOG_LEVEL "$LIVEKIT_LOG_LEVEL")
+EOF
+else
+	echo "lk-jwt-setup: $envfile has no managed-by marker; leaving it" >&2
+fi
+
+write_registration() {
+	local dest=$1 owner=$2 as_token=$3 hs_token=$4
+	atomic_write "$dest" 0640 "$owner" <<EOF
+$marker
+# Rewritten on service start. Remove the marker to keep edits.
+# Tokens are kept across rewrites. url is null: Synapse pushes no events.
+id: lk-jwt-service
+as_token: $as_token
+hs_token: $hs_token
+sender_localpart: _lk_jwt_service
+namespaces:
+  users:
+    - exclusive: false
+      regex: ".*"
+url: null
+io.element.msc4502.scopes:
+  - "urn:matrix:client:io.element.msc4502:rooms:is_joined"
+io.element.msc4512.proxy_prefix: rtc/livekit
+io.element.msc4512.proxy_url: $local_service_url
+EOF
+}
+
+if file_is_ours "$reg"; then
+	as_token=$(read_token "$reg" as_token || true)
+	hs_token=$(read_token "$reg" hs_token || true)
+	if [ -z "$as_token" ] && file_is_ours "$synapse_reg"; then
+		as_token=$(read_token "$synapse_reg" as_token || true)
+	fi
+	if [ -z "$hs_token" ] && file_is_ours "$synapse_reg"; then
+		hs_token=$(read_token "$synapse_reg" hs_token || true)
+	fi
+	if [ -z "$as_token" ]; then
+		as_token=$(openssl rand -hex 32)
+	fi
+	if [ -z "$hs_token" ]; then
+		hs_token=$(openssl rand -hex 32)
+	fi
+	[ -n "$as_token" ] && [ -n "$hs_token" ] || die "could not generate application service tokens"
+	write_registration "$reg" root:lk-jwt "$as_token" "$hs_token"
+	# The sysusers trigger may not have run yet in this RPM transaction.
+	if [ -f /usr/lib/sysusers.d/synapse.conf ]; then
+		systemd-sysusers /usr/lib/sysusers.d/synapse.conf >/dev/null 2>&1 || true
+	fi
+	if getent group synapse >/dev/null && [ -d /etc/synapse ]; then
+		install -d -m 0750 -o root -g synapse /etc/synapse/appservices
+		if file_is_ours "$synapse_reg"; then
+			write_registration "$synapse_reg" root:synapse "$as_token" "$hs_token"
+		else
+			echo "lk-jwt-setup: $synapse_reg has no managed-by marker; leaving it" >&2
+		fi
+	fi
+else
+	echo "lk-jwt-setup: $reg has no managed-by marker; leaving it" >&2
+fi
+
+synapse_ready=false
+if rpm -q synapse >/dev/null 2>&1 && [ -d /etc/synapse/conf.d ]; then
+	ver=$(rpm -q --qf '%{VERSION}' synapse)
+	# sort writes every line. head -n 1 would SIGPIPE it under pipefail.
+	mapfile -t _vers < <(printf '%s\n%s\n' "$ver" 1.166.0 | sort -V)
+	oldest=${_vers[0]}
+	if [ "$oldest" = 1.166.0 ]; then
+		synapse_ready=true
+	else
+		echo "lk-jwt-setup: synapse $ver is older than 1.166.0; not writing $synapse_conf" >&2
+	fi
+fi
+
+if [ "$synapse_ready" = true ] && file_is_ours "$synapse_conf"; then
+	if [ ! -e "$synapse_reg" ]; then
+		echo "lk-jwt-setup: not writing $synapse_conf because $synapse_reg does not exist" >&2
+	else
+		atomic_write "$synapse_conf" 0640 root:synapse <<EOF
+$marker
+# Rewritten from $sysconfig. Remove the marker to keep edits.
+#
+# Synapse merges config files one top-level key at a time. Each key below
+# replaces the whole value from homeserver.yaml. Keys replaced:
+#   experimental_features, max_event_delay_duration, rc_message,
+#   rc_delayed_event_mgmt, app_service_config_files, matrix_rtc,
+#   extra_well_known_client_content
+# If homeserver.yaml sets any of those, move that configuration here or
+# remove the marker and maintain this file yourself.
+experimental_features:
+  msc4143_enabled: true
+  msc4502_enabled: true
+  msc4512_enabled: true
+max_event_delay_duration: 24h
+rc_message:
+  per_second: 0.5
+  burst_count: 30
+rc_delayed_event_mgmt:
+  per_second: 1
+  burst_count: 20
+app_service_config_files:
+  - $synapse_reg
+matrix_rtc:
+  transports:
+    - type: m.livekit
+      url: $LIVEKIT_URL
+      livekit_service_url: $service_url
+    - type: livekit
+      url: $LIVEKIT_URL
+      livekit_service_url: $service_url
+extra_well_known_client_content:
+  org.matrix.msc4143.rtc_foci:
+    - type: livekit
+      livekit_service_url: $service_url
+EOF
+		echo "lk-jwt-setup: wrote $synapse_conf. Restart synapse to apply it." >&2
+	fi
+elif [ "$synapse_ready" = true ]; then
+	echo "lk-jwt-setup: $synapse_conf has no managed-by marker; leaving it" >&2
+fi

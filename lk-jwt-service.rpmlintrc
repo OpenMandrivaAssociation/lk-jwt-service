@@ -1,0 +1,3 @@
+addFilter("spelling-error .'conf'")
+addFilter("spelling-error .'rtc'")
+addFilter("spelling-error .'yaml'")

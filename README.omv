@@ -1,0 +1,89 @@
+lk-jwt-service is the Matrix side of Element voice and video calls.
+LiveKit (the livekit package) moves the audio and video. This service
+checks that a caller is allowed into the room and issues the token.
+Element Web already contains the call widget, so there is no separate
+call website to install.
+
+What you need for a call on this machine
+-----------------------------------------
+1. A homeserver name. In /etc/sysconfig/synapse set SYNAPSE_SERVER_NAME
+   to a name you control. example.com, example.org and example.net are
+   refused. Then start synapse once so it writes its config:
+
+     systemctl enable --now synapse
+
+2. Install this package. It starts LiveKit and itself, generates
+   /etc/livekit/key, and writes:
+
+     /etc/synapse/conf.d/matrix-rtc.yaml
+     /etc/synapse/appservices/lk-jwt-service.yaml
+     /etc/lk-jwt-service/registration.yaml
+
+3. Restart synapse if it was already running. The package does that
+   when the MatrixRTC file was written during install.
+
+     systemctl try-restart synapse
+
+4. Point Element at that homeserver. In /etc/element/config.json set
+   default_server_config to http://127.0.0.1:8008 and the same server
+   name. Open http://element.localhost/ and register two users (two
+   browsers, or one normal window and one private window). Start a
+   call from a room both users have joined.
+
+matrix.org accounts do not use this SFU. They use matrix.org's. This
+stack is for homeservers you run here.
+
+The defaults
+------------
+LiveKit signaling is ws://127.0.0.1:7880. Tokens are
+http://127.0.0.1:7882. Media is UDP 50000-50200 on the loopback
+interface. That reaches browsers on this machine only.
+
+/etc/sysconfig/lk-jwt-service and /etc/sysconfig/livekit hold the
+knobs. Files under /etc/livekit and /etc/lk-jwt-service that still
+contain "managed-by:" are rewritten on start. Remove that line to keep
+your own copy. The API secret is created once, in /etc/livekit/key,
+and shared by both services.
+
+Synapse merges config one top-level key at a time. matrix-rtc.yaml
+replaces the whole of experimental_features, max_event_delay_duration,
+rc_message, rc_delayed_event_mgmt, app_service_config_files,
+matrix_rtc and extra_well_known_client_content. A homeserver.yaml that
+only has those keys commented out is fine. If you set any of them
+yourself, move that configuration into the managed file or remove the
+marker and maintain it by hand.
+
+Synapse older than 1.166 is left alone. Install or upgrade synapse
+first, then restart lk-jwt-service so the config is written, then
+restart synapse.
+
+If lk-jwt-service will not start, the journal says why. The usual
+reason is that no homeserver name is set. It waits rather than
+inventing one. StartLimitBurst stops the retries after a few attempts.
+
+Calls from another machine
+--------------------------
+Loopback media does not leave this computer. For a LAN:
+
+  In /etc/sysconfig/livekit set LIVEKIT_NODE_IP to an address the other
+  machine can send UDP to, and LIVEKIT_BIND to 0.0.0.0 or that address.
+  Open UDP 50000-50200.
+
+  In /etc/sysconfig/lk-jwt-service set LIVEKIT_URL to
+  ws://that-address:7880 and, if you put TLS or a path in front, set
+  LIVEKIT_SERVICE_URL to the http(s) URL browsers will use for tokens.
+
+  systemctl restart lk-jwt-service livekit synapse
+
+An nginx example that is not enabled is installed at
+
+  /usr/share/lk-jwt-service/nginx-livekit.localhost.conf
+
+Use it for a livekit.localhost name, or for proxying the token and
+signaling URLs through element.localhost when a browser refuses a page
+on element.localhost talking to 127.0.0.1. Media still needs the UDP
+ports. It is not proxied.
+
+Element on http://element.localhost/ is a secure-enough context for the
+camera and microphone. Keep the call on http for this local setup.
+Mixing it with an https page blocks the websocket.

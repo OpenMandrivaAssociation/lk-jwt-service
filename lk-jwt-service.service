@@ -1,0 +1,52 @@
+[Unit]
+Description=MatrixRTC LiveKit authorization service
+Documentation=https://github.com/element-hq/lk-jwt-service
+After=network-online.target livekit.service
+Wants=network-online.target livekit.service
+# In [Unit], not [Service]. systemd 262 ignores them in [Service].
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=lk-jwt
+Group=lk-jwt
+# Read /etc/livekit/key, which is group livekit.
+SupplementaryGroups=livekit
+# Root: write /etc before the sandbox applies. The '+' ignores User=.
+ExecStartPre=+/usr/libexec/lk-jwt-setup
+# Written by ExecStartPre. Optional so a missing file does not skip that
+# script. systemd reads the file after ExecStartPre, before ExecStart.
+EnvironmentFile=-/etc/lk-jwt-service/environment
+ExecStart=/usr/bin/lk-jwt-service
+StateDirectory=lk-jwt-service
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/lk-jwt-service
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The Rust runtime maps writable executable pages.
+MemoryDenyWriteExecute=false
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+# MatrixRTC authorization in front of the LiveKit SFU.
+# lk-jwt-setup rewrites /etc/lk-jwt-service/environment from these values
+# while that file still has the managed-by marker.
+#
+# Leave LIVEKIT_FULL_ACCESS_HOMESERVERS empty to use SYNAPSE_SERVER_NAME
+# from /etc/sysconfig/synapse, or the server_name in
+# /etc/synapse/homeserver.yaml. The service does not start until one of
+# those is set. Do not set this to "*".
+#
+# LIVEKIT_URL is the WebSocket address Element is told to open for media
+# signaling. LIVEKIT_SERVICE_URL is the HTTP address Element is told to
+# use for tokens. Leave LIVEKIT_SERVICE_URL empty to use http:// and the
+# listen address below (127.0.0.1 when the listen address is unspecified).
+# Synapse always proxies to that listen address, not to LIVEKIT_SERVICE_URL.
+#
+# The defaults work for browsers on this machine. For a LAN or a public
+# name, set LIVEKIT_URL and LIVEKIT_SERVICE_URL to URLs those browsers can
+# reach, and set LIVEKIT_NODE_IP / LIVEKIT_BIND in /etc/sysconfig/livekit
+# to match. See /usr/share/lk-jwt-service/nginx-livekit.localhost.conf.
+
+LIVEKIT_URL=ws://127.0.0.1:7880
+LIVEKIT_JWT_BIND=127.0.0.1:7882
+LIVEKIT_SERVICE_URL=
+LIVEKIT_FULL_ACCESS_HOMESERVERS=
+LIVEKIT_CS_API_URL=http://127.0.0.1:8008
+# Optional. server_name=base_url pairs, comma-separated. When set, this
+# replaces LIVEKIT_CS_API_URL. Use it when the homeserver's client API is
+# not http://127.0.0.1:8008 (the packaged Synapse default).
+LIVEKIT_CS_API_URL_OVERRIDES=
+LIVEKIT_LOG_LEVEL=info
