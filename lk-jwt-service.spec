@@ -39,7 +39,6 @@ Source7:	README.omv
 Patch0:		lk-jwt-service-ring.patch
 
 BuildRequires:	cargo
-BuildRequires:	clang
 BuildRequires:	rust
 BuildRequires:	rust-packaging
 BuildRequires:	zstd
